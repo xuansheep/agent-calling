@@ -1,2 +1,7 @@
 .idea
 docs
+.agents/calling/
+.tmp/
+__pycache__/
+*.pyc
+.*.tmp
