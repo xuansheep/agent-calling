@@ -1,6 +1,6 @@
 {
   "name": "agent-calling",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "description": "Codex MCP bridge for delegating plans to Claude Code.",
   "type": "module",
   "bin": {
