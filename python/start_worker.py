@@ -1,5 +1,6 @@
 from __future__ import annotations
 import base64
+from datetime import datetime
 import argparse
 import json
 import os
@@ -29,6 +30,17 @@ from common import (
 
 TERMINAL_STATES = {"completed", "failed", "blocked"}
 WORKER_HEARTBEAT_TIMEOUT_SECONDS = 30
+MCP_OPEN_NEW_WINDOW = False
+
+
+def parse_bool(value: str) -> bool:
+    normalized = value.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    raise argparse.ArgumentTypeError("expected one of: true, false")
+
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -41,6 +53,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--run-id", help="Process only this run id in legacy worker mode and then exit.")
     parser.add_argument("--mcp", action="store_true", help="Run as an MCP stdio server managed by Codex.")
+    parser.add_argument(
+        "--window",
+        type=parse_bool,
+        default=None,
+        help="Whether claude_bridge_run opens a new worker window in MCP mode. Defaults to false.",
+    )
     return parser
 
 
@@ -56,16 +74,56 @@ def project_root_from_args(arguments: dict[str, Any] | None = None) -> Path:
     return Path.cwd().resolve()
 
 
+def validate_task_name(value: Any) -> str:
+    task_name = str(value).strip()
+    if not task_name:
+        raise ValueError("taskName 不能为空")
+    invalid_chars = set('<>:"/\\|?*')
+    if any(char in invalid_chars or ord(char) < 32 for char in task_name):
+        raise ValueError("taskName 包含非法文件名字符")
+    return task_name
+
+
+def build_task_id(task_name: str) -> str:
+    return f"{datetime.now().strftime('%Y-%m-%d')}-{task_name}"
+
+
+def resolve_run_id(arguments: dict[str, Any], project_root: Path, bridge_root: Path) -> str:
+    if arguments.get("runId"):
+        return str(arguments["runId"])
+    if arguments.get("taskName") is None:
+        raise ValueError("claude_bridge_submit requires taskName")
+    base_run_id = build_task_id(validate_task_name(arguments["taskName"]))
+    run_id = base_run_id
+    sequence = 2
+    while task_file(bridge_root, run_id).exists() or mcp_run_dir(project_root, run_id).exists():
+        run_id = f"{base_run_id}-{sequence}"
+        sequence += 1
+    return run_id
+
+
+def status_value(status: dict[str, Any]) -> Any:
+    return status.get("status")
+
+
+def normalize_status_changes(changes: dict[str, Any]) -> dict[str, Any]:
+    if "status" in changes and "state" not in changes:
+        changes["state"] = changes["status"]
+    elif "state" in changes and "status" not in changes:
+        changes["status"] = changes["state"]
+    return changes
+
+
 def calling_workspace(project_root: Path) -> Path:
-    return project_root / ".agents" / "calling"
+    return project_root / "docs" / "agent-calling"
 
 
 def logs_root(project_root: Path) -> Path:
-    return calling_workspace(project_root) / "logs"
+    return calling_workspace(project_root)
 
 
 def mcp_run_dir(project_root: Path, run_id: str) -> Path:
-    return logs_root(project_root) / "runs" / run_id
+    return logs_root(project_root) / "tasks" / run_id
 
 
 def mcp_status_path(project_root: Path, run_id: str) -> Path:
@@ -73,7 +131,6 @@ def mcp_status_path(project_root: Path, run_id: str) -> Path:
 
 
 def ensure_mcp_dirs(project_root: Path) -> None:
-    calling_workspace(project_root).mkdir(parents=True, exist_ok=True)
     ensure_bridge_dirs(logs_root(project_root))
 
 
@@ -128,7 +185,7 @@ def find_windows_powershell() -> str | None:
 
 
 def select_worker_launcher() -> dict[str, str] | None:
-    terminal = None if os.environ.get("AGENT_CALLING_DISABLE_NEW_CONSOLE") == "1" else find_windows_terminal()
+    terminal = find_windows_terminal()
     pwsh = find_powershell7()
     windows_powershell = find_windows_powershell()
     if terminal:
@@ -177,11 +234,57 @@ def encode_powershell_command(script: str) -> str:
 
 
 def worker_creation_flags() -> int:
-    if os.environ.get("AGENT_CALLING_DISABLE_NEW_CONSOLE") == "1":
-        return 0
     if os.name == "nt":
         return subprocess.CREATE_NEW_CONSOLE
     return 0
+
+
+def ensure_background_worker(project_root: Path, run_id: str) -> dict[str, Any]:
+    ensure_mcp_dirs(project_root)
+    bridge_root = logs_root(project_root)
+    current_run_dir = mcp_run_dir(project_root, run_id)
+    current_run_dir.mkdir(parents=True, exist_ok=True)
+    stdout_path = current_run_dir / "worker.stdout.log"
+    stderr_path = current_run_dir / "worker.stderr.log"
+    command = [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        "--workspace",
+        str(project_root),
+        "--bridge-root",
+        str(bridge_root),
+        "--once",
+        "--run-id",
+        run_id,
+    ]
+    stdout_file = stdout_path.open("ab")
+    stderr_file = stderr_path.open("ab")
+    try:
+        process = subprocess.Popen(command, cwd=str(project_root), stdout=stdout_file, stderr=stderr_file)
+    finally:
+        stdout_file.close()
+        stderr_file.close()
+    append_log(logs_root(project_root) / "bridge.log", "started background worker")
+    return {
+        "opened": False,
+        "available": False,
+        "pid": process.pid,
+        "state": "starting",
+        "runId": run_id,
+        "bridgeRoot": str(bridge_root.resolve()),
+        "powershellPath": None,
+        "launcherType": "background",
+        "launcherPath": str(Path(sys.executable).resolve()),
+        "launchMode": "backgroundWorker",
+        "stdoutPath": str(stdout_path.resolve()),
+        "stderrPath": str(stderr_path.resolve()),
+    }
+
+
+def ensure_worker(project_root: Path, run_id: str) -> dict[str, Any]:
+    if MCP_OPEN_NEW_WINDOW:
+        return ensure_visible_worker(project_root, run_id)
+    return ensure_background_worker(project_root, run_id)
 
 
 def ensure_visible_worker(project_root: Path, run_id: str) -> dict[str, Any]:
@@ -202,8 +305,6 @@ def ensure_visible_worker(project_root: Path, run_id: str) -> dict[str, Any]:
         cwd=str(project_root),
         creationflags=creation_flags,
     )
-    if os.environ.get("AGENT_CALLING_DISABLE_NEW_CONSOLE") == "1":
-        process.wait(timeout=5)
     append_log(logs_root(project_root) / "bridge.log", f"opened visible worker window via {launcher['type']}")
     return {
         "opened": True,
@@ -236,6 +337,7 @@ def mcp_health(arguments: dict[str, Any]) -> dict[str, Any]:
         "workerAvailable": worker_available(worker, WORKER_HEARTBEAT_TIMEOUT_SECONDS),
         "workerPid": worker.get("pid") if worker else None,
         "workerState": worker.get("state") if worker else None,
+        "window": MCP_OPEN_NEW_WINDOW,
         "bridgeRoot": str(bridge_root.resolve()),
         "terminalAvailable": terminal is not None,
         "terminalPath": terminal,
@@ -257,7 +359,7 @@ def mcp_submit(arguments: dict[str, Any]) -> dict[str, Any]:
     project_root = project_root_from_args(arguments)
     ensure_mcp_dirs(project_root)
     bridge_root = logs_root(project_root)
-    run_id = str(arguments.get("runId") or f"run-{uuid.uuid4()}")
+    run_id = resolve_run_id(arguments, project_root, bridge_root)
     current_run_dir = mcp_run_dir(project_root, run_id)
     current_task_file = task_file(bridge_root, run_id)
     if current_task_file.exists() or current_run_dir.exists():
@@ -280,6 +382,7 @@ def mcp_submit(arguments: dict[str, Any]) -> dict[str, Any]:
     write_text(plan_file, plan_text)
     status = {
         "runId": run_id,
+        "status": "queued",
         "state": "queued",
         "exitCode": None,
         "createdAt": now_iso(),
@@ -313,7 +416,7 @@ def mcp_run(arguments: dict[str, Any]) -> dict[str, Any]:
     project_root = Path(submitted["projectRoot"])
     timeout_seconds = float(arguments.get("timeoutSeconds", 10800))
     poll_seconds = float(arguments.get("pollSeconds", 1))
-    worker = ensure_visible_worker(project_root, run_id)
+    worker = ensure_worker(project_root, run_id)
     status = wait_mcp_terminal_status(project_root, run_id, timeout_seconds, poll_seconds)
     completion = read_mcp_completion(status)
     return {"status": status, "worker": worker, "completion": completion}
@@ -400,7 +503,7 @@ def update_mcp_status(project_root: Path, run_id: str, **changes: Any) -> dict[s
     if not path.exists():
         raise FileNotFoundError(f"未找到执行状态: runId={run_id}")
     status = read_json(path)
-    status.update(changes)
+    status.update(normalize_status_changes(changes))
     status["updatedAt"] = now_iso()
     write_json(path, status)
     return status
@@ -420,7 +523,7 @@ def wait_mcp_terminal_status(
     sleep_seconds = max(0.05, poll_seconds)
     while True:
         status = latest_mcp_status(project_root, run_id)
-        if status.get("state") in TERMINAL_STATES:
+        if status_value(status) in TERMINAL_STATES:
             return status
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -463,6 +566,7 @@ def mcp_tools() -> list[dict[str, Any]]:
             "planText": {"type": "string"},
             "planPath": {"type": "string"},
             "runId": {"type": "string"},
+            "taskName": {"type": "string"},
             "timeoutSeconds": {"type": "number"},
             "pollSeconds": {"type": "number"},
         },
@@ -475,7 +579,7 @@ def mcp_tools() -> list[dict[str, Any]]:
         },
         {
             "name": "claude_bridge_run",
-            "description": "Submit a Codex plan and open a visible PowerShell 7 Claude worker window.",
+            "description": "Submit a Codex plan and run Claude through a worker, using a background worker by default.",
             "inputSchema": text_or_path,
         },
         {
@@ -573,7 +677,7 @@ def register_worker(bridge_root: Path, workspace: Path, state: str, current_run_
 
 def find_next_task(bridge_root: Path, run_id: str | None = None) -> dict | None:
     tasks_dir = bridge_root / "tasks"
-    task_paths = [task_file(bridge_root, run_id)] if run_id else sorted(tasks_dir.glob("*.json"), key=lambda p: p.stat().st_mtime)
+    task_paths = [task_file(bridge_root, run_id)] if run_id else sorted(tasks_dir.glob("*/task.json"), key=lambda p: p.stat().st_mtime)
     for path in task_paths:
         if not path.exists():
             continue
@@ -586,7 +690,7 @@ def find_next_task(bridge_root: Path, run_id: str | None = None) -> dict | None:
             if not path_status.exists():
                 continue
             status = read_json(path_status)
-            if status.get("state") == "queued":
+            if status.get("status") == "queued" or ("status" not in status and status.get("state") == "queued"):
                 return task
         except Exception as exc:
             print(f"跳过无法读取的任务文件: {path} cause={exc}", flush=True)
@@ -596,7 +700,7 @@ def find_next_task(bridge_root: Path, run_id: str | None = None) -> dict | None:
 def update_status(bridge_root: Path, run_id: str, **changes) -> dict:
     path = status_file(bridge_root, run_id)
     status = read_json(path) if path.exists() else {"runId": run_id}
-    status.update(changes)
+    status.update(normalize_status_changes(changes))
     status["updatedAt"] = now_iso()
     write_json(path, status)
     return status
@@ -613,7 +717,7 @@ def process_task(task: dict, bridge_root: Path) -> int:
     update_status(
         bridge_root,
         run_id,
-        state="running",
+        status="running",
         startedAt=now_iso(),
         logPath=str(log_path),
         completionPath=str(completion_path),
@@ -673,7 +777,7 @@ def process_task(task: dict, bridge_root: Path) -> int:
     update_status(
         bridge_root,
         run_id,
-        state=state,
+        status=state,
         exitCode=exit_code,
         completedAt=now_iso(),
         completionPath=str(completion_path),
@@ -701,7 +805,7 @@ def run_legacy_worker(args: argparse.Namespace) -> int:
             current_status = status_file(bridge_root, args.run_id)
             if current_status.exists():
                 status = read_json(current_status)
-                state = status.get("state")
+                state = status.get("status") or status.get("state")
                 if state in TERMINAL_STATES:
                     print(f"指定任务已是终态: runId={args.run_id} state={state}", flush=True)
                     return 0 if state == "completed" else 2
@@ -726,7 +830,10 @@ def run_legacy_worker(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
+    global MCP_OPEN_NEW_WINDOW
     args = build_parser().parse_args()
+    if args.window is not None:
+        MCP_OPEN_NEW_WINDOW = args.window
     if args.mcp:
         return run_mcp_server()
     return run_legacy_worker(args)

@@ -34,6 +34,7 @@ def main() -> int:
 
     status = read_json(path)
     print(f"runId: {status.get('runId')}")
+    print(f"status: {status.get('status') or status.get('state')}")
     print(f"state: {status.get('state')}")
     print(f"exitCode: {status.get('exitCode')}")
     print(f"planPath: {status.get('planPath')}")
