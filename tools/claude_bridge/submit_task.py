@@ -23,7 +23,7 @@ from common import (
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Submit a Codex plan to a visible Claude worker window.")
     parser.add_argument("--workspace", default=".", help="Workspace root. Defaults to current directory.")
-    parser.add_argument("--bridge-root", help="Bridge runtime directory. Defaults to <workspace>/.tmp/agent-bridge.")
+    parser.add_argument("--bridge-root", help="Bridge runtime directory. Defaults to <workspace>/.tmp/agent-calling.")
     parser.add_argument("--plan-path", required=True, help="Markdown plan file to hand to Claude.")
     parser.add_argument("--run-id", help="Optional run id. Generated when omitted.")
     parser.add_argument("--heartbeat-timeout-seconds", type=int, default=30)
@@ -59,6 +59,7 @@ def main() -> int:
 
     status = {
         "runId": run_id,
+        "status": "queued",
         "state": "queued",
         "exitCode": None,
         "createdAt": now_iso(),
@@ -77,7 +78,7 @@ def main() -> int:
     }
     write_json(status_file(bridge_root, run_id), status)
     write_json(current_task_file, task)
-    print_json({"runId": run_id, "state": "queued", "statusPath": str(status_file(bridge_root, run_id))})
+    print_json({"runId": run_id, "status": "queued", "state": "queued", "statusPath": str(status_file(bridge_root, run_id))})
     return 0
 
 

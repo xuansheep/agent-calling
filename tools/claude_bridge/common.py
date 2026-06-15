@@ -20,11 +20,11 @@ def as_path(value: str | Path) -> Path:
 
 
 def default_bridge_root(workspace: Path) -> Path:
-    return workspace / ".tmp" / "agent-bridge"
+    return workspace / "docs" / "agent-calling"
 
 
 def ensure_bridge_dirs(bridge_root: Path) -> None:
-    for name in ("worker", "tasks", "runs"):
+    for name in ("worker", "tasks"):
         (bridge_root / name).mkdir(parents=True, exist_ok=True)
 
 
@@ -47,15 +47,15 @@ def worker_file(bridge_root: Path) -> Path:
 
 
 def status_file(bridge_root: Path, run_id: str) -> Path:
-    return bridge_root / "runs" / run_id / "status.json"
+    return run_dir(bridge_root, run_id) / "status.json"
 
 
 def run_dir(bridge_root: Path, run_id: str) -> Path:
-    return bridge_root / "runs" / run_id
+    return bridge_root / "tasks" / run_id
 
 
 def task_file(bridge_root: Path, run_id: str) -> Path:
-    return bridge_root / "tasks" / f"{run_id}.json"
+    return run_dir(bridge_root, run_id) / "task.json"
 
 
 def load_worker(bridge_root: Path) -> dict | None:
